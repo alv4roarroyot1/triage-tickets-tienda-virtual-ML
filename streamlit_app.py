@@ -1,13 +1,13 @@
 """
-Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana (Prototipo ML V2)
+Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana (Prototipo ML V2.1)
 Despliegue 100% gratuito en Streamlit Community Cloud (https://share.streamlit.io).
 
-Funcionalidades:
-- Clasificación calibrada de Categoría Técnica (topic) -> Cola Tienda Virtual + Prioridad + SLA.
-- Limpieza automática de PII (Ley N° 29733 Perú y GDPR) antes de inferir o registrar logs.
-- Capa híbrida: umbral orientado a riesgo para 'high' + Safety Override + Abstención a revisión humana.
-- Explicabilidad local en tiempo real (contribución de términos clave tipo SHAP lineal).
-- Monitoreo en vivo de latencia, tasa de abstención y registro descargable de feedback humano (drift).
+Mejoras V2.1:
+- Identidad visual SaaS moderna (tarjetas KPI, badges de estado y estilo limpio).
+- Gráficas interactivas de explicabilidad local con Plotly (fondo transparente y tooltips).
+- Comparador en vivo "Antes vs. Después" de anonimización PII (Ley N° 29733 / GDPR).
+- Triaje por lote (carga de CSV + descarga de resultados) e historial de sesión.
+- Model Card ejecutiva en Pestaña 3 (tarjetas + tablas por clase + JSON colapsable).
 """
 
 from datetime import datetime
@@ -16,22 +16,64 @@ import re
 import time
 
 import joblib
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 # =============================================================================
-# 1. CONFIGURACIÓN DE PÁGINA Y CONSTANTES
+# 1. CONFIGURACIÓN DE PÁGINA Y ESTILOS VISUALES
 # =============================================================================
 st.set_page_config(
     page_title="Triage Inteligente de Tickets — Tienda Virtual",
     page_icon="🎫",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
+st.markdown(
+    """
+    <style>
+    /* Mejora tipográfica y tarjetas limpias */
+    .block-container { padding-top: 1.6rem; padding-bottom: 2rem; }
+    div[data-testid="stMetric"] {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 12px;
+        padding: 14px 16px;
+    }
+    .status-pill-auto {
+        display: inline-block; padding: 6px 14px; border-radius: 999px;
+        background: rgba(16, 185, 129, 0.16); color: #34d399;
+        border: 1px solid rgba(16, 185, 129, 0.45); font-weight: 600; font-size: 0.92rem;
+    }
+    .status-pill-review {
+        display: inline-block; padding: 6px 14px; border-radius: 999px;
+        background: rgba(245, 158, 11, 0.16); color: #fbbf24;
+        border: 1px solid rgba(245, 158, 11, 0.45); font-weight: 600; font-size: 0.92rem;
+    }
+    .status-pill-override {
+        display: inline-block; padding: 6px 14px; border-radius: 999px;
+        background: rgba(239, 68, 68, 0.16); color: #f87171;
+        border: 1px solid rgba(239, 68, 68, 0.45); font-weight: 600; font-size: 0.92rem;
+        margin-left: 8px;
+    }
+    .info-card {
+        background: rgba(255, 255, 255, 0.025);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        border-radius: 12px;
+        padding: 14px 18px;
+        margin-top: 10px;
+        margin-bottom: 12px;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# =============================================================================
+# 2. CONSTANTES, REGEX PII Y CARGA DEL MODELO
+# =============================================================================
 BUNDLE_PATH = Path("triage_bundle_v2.joblib")
 FEEDBACK_LOG_PATH = Path("feedback_monitoreo.csv")
 
@@ -72,7 +114,7 @@ EXAMPLES = {
     "Seleccionar un ejemplo...": ("", ""),
     "1. Caída de pagos + XSS (Crítico / Safety Override)": (
         "Checkout payment gateway crash and XSS vulnerability on cart page",
-        "Multiple customers report checkout down when paying with Visa card. Logs show XSS vector in coupon field. Contact soporte@tienda.pe.",
+        "Multiple customers report checkout down when paying with Visa card from IP 190.235.42.18. Logs show XSS vector in coupon field. Contact soporte@tienda.pe or @admin_pagos.",
     ),
     "2. Lentitud y fuga de memoria en catálogo": (
         "Slow loading time and high memory usage on product search catalog",
@@ -84,9 +126,17 @@ EXAMPLES = {
     ),
     "4. Consulta de documentación / Webhooks": (
         "How to configure webhook retry intervals in documentation?",
-        "I checked the README guide but cannot find an example for retrying order status webhooks.",
+        "I checked the README guide at https://docs.tienda.pe/webhooks but cannot find an example for retrying order status webhooks.",
     ),
 }
+
+SAMPLE_BATCH_CSV = (
+    "title,body\n"
+    '"Checkout payment gateway down on Visa","Customers cannot checkout since 10:00 AM, contact pagos@tienda.pe"\n'
+    '"High memory leak on search filters","Catalog page freezes after applying 5 filters on Android"\n'
+    '"Add Yape QR option in cart","Feature request to add instant Yape payment button"\n'
+    '"How to reset API webhook docs","Where is the documentation example for order webhooks?"\n'
+)
 
 
 @st.cache_resource
@@ -104,7 +154,6 @@ SAFETY_PATTERNS = (
 )
 SAFETY_REGEX = re.compile("|".join(SAFETY_PATTERNS), flags=re.IGNORECASE)
 
-# Estado de sesión para monitoreo en vivo
 if "metrics" not in st.session_state:
     st.session_state.metrics = {
         "total": 0,
@@ -115,12 +164,14 @@ if "metrics" not in st.session_state:
     }
 if "last_result" not in st.session_state:
     st.session_state.last_result = None
+if "history" not in st.session_state:
+    st.session_state.history = []
 
 
 # =============================================================================
-# 2. FUNCIONES DE LIMPIEZA PII, INFERENCIA Y EXPLICABILIDAD
+# 3. LIMPIEZA PII, EXPLICABILIDAD PLOTLY E INFERENCIA
 # =============================================================================
-def clean_and_anonymize_text(title: str, body: str) -> tuple[str, list[str]]:
+def clean_and_anonymize_text(title: str, body: str) -> tuple[str, str, list[str]]:
     raw = f"{(title or '').strip()}. {(body or '').strip()}".strip()
     redacted = []
     if RE_EMAIL.search(raw):
@@ -141,28 +192,28 @@ def clean_and_anonymize_text(title: str, body: str) -> tuple[str, list[str]]:
     text = RE_IP.sub(" [ip_addr] ", text)
     text = RE_HEX_HASH.sub(" [token_hash] ", text)
     text = RE_WHITESPACE.sub(" ", text).strip()
-    return text, redacted
+    return raw, text, redacted
 
 
-def build_explanation_plot(clean_text: str, lr_pipeline, target_class: str, title_plot: str):
-    fig, ax = plt.subplots(figsize=(6.2, 3.6))
+def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, title_plot: str):
+    """Genera gráfico interactivo Plotly con fondo transparente y tooltips precisos."""
+    fig = go.Figure()
     if lr_pipeline is None:
-        ax.text(
-            0.5, 0.5,
-            "Sube triage_bundle_v2.joblib al repo\npara ver explicabilidad lineal en vivo",
-            ha="center", va="center", fontsize=10, color="#4a5568",
+        fig.add_annotation(
+            text="Sube triage_bundle_v2.joblib para activar explicabilidad en vivo",
+            xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
+            font=dict(size=13, color="#94a3b8"),
         )
-        ax.axis("off")
-        plt.tight_layout()
+        fig.update_layout(
+            height=320, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            xaxis=dict(visible=False), yaxis=dict(visible=False),
+        )
         return fig
 
     vec = lr_pipeline.named_steps["tfidf"]
     clf = lr_pipeline.named_steps["clf"]
     classes = list(clf.classes_)
     if target_class not in classes:
-        ax.text(0.5, 0.5, "Clase no encontrada en el explicador", ha="center", va="center")
-        ax.axis("off")
-        plt.tight_layout()
         return fig
 
     cls_idx = classes.index(target_class)
@@ -172,9 +223,15 @@ def build_explanation_plot(clean_text: str, lr_pipeline, target_class: str, titl
 
     nz_indices = x_vec.nonzero()[1]
     if len(nz_indices) == 0:
-        ax.text(0.5, 0.5, "No se hallaron términos del vocabulario en el texto", ha="center", va="center")
-        ax.axis("off")
-        plt.tight_layout()
+        fig.add_annotation(
+            text="Sin términos coincidentes en el vocabulario TF-IDF",
+            xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
+            font=dict(size=13, color="#94a3b8"),
+        )
+        fig.update_layout(
+            height=320, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            xaxis=dict(visible=False), yaxis=dict(visible=False),
+        )
         return fig
 
     contribs = x_vec.data * coefs[nz_indices]
@@ -182,19 +239,35 @@ def build_explanation_plot(clean_text: str, lr_pipeline, target_class: str, titl
     order = np.argsort(np.abs(contribs))[-10:]
     top_terms = terms[order]
     top_vals = contribs[order]
+    colors = ["#14b8a6" if v >= 0 else "#f43f5e" for v in top_vals]
 
-    colors = ["#2a9d8f" if v >= 0 else "#e76f51" for v in top_vals]
-    ax.barh(top_terms, top_vals, color=colors)
-    ax.axvline(0, color="#1a202c", linewidth=0.8)
-    ax.set_title(title_plot, fontsize=10.5, fontweight="bold")
-    ax.set_xlabel("Contribución local (+ favorece / - penaliza)")
-    plt.tight_layout()
+    fig.add_trace(
+        go.Bar(
+            x=top_vals,
+            y=top_terms,
+            orientation="h",
+            marker=dict(color=colors, line=dict(width=0)),
+            hovertemplate="<b>%{y}</b><br>Contribución: %{x:+.4f}<extra></extra>",
+        )
+    )
+    fig.add_vline(x=0, line_width=1, line_color="#64748b")
+    fig.update_layout(
+        title=dict(text=title_plot, font=dict(size=14)),
+        xaxis_title="Contribución local (+ favorece / − penaliza)",
+        yaxis_title="",
+        height=340,
+        margin=dict(l=10, r=15, t=42, b=36),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(gridcolor="rgba(148,163,184,0.16)", zeroline=False),
+        yaxis=dict(gridcolor="rgba(0,0,0,0)"),
+    )
     return fig
 
 
 def predict_ticket(title: str, body: str) -> dict:
     t0 = time.perf_counter()
-    clean_text, redacted = clean_and_anonymize_text(title, body)
+    raw_text, clean_text, redacted = clean_and_anonymize_text(title, body)
     override_triggered = bool(SAFETY_REGEX.search(clean_text))
 
     if DEMO_MODE:
@@ -241,7 +314,7 @@ def predict_ticket(title: str, body: str) -> dict:
         if override_triggered:
             priority_pred = "high"
             override_note = "Safety Override activado (incidente crítico de seguridad/pagos)"
-        elif high_prob >= float(BUNDLE.get("priority_high_threshold", 0.25)):
+        elif high_prob >= float(BUNDLE.get("priority_high_threshold", 0.08)):
             priority_pred = "high"
             override_note = (
                 f"Umbral orientado a riesgo (P(high)={high_prob:.1%} >= "
@@ -249,9 +322,9 @@ def predict_ticket(title: str, body: str) -> dict:
             )
 
         needs_review = (
-            topic_conf < float(BUNDLE.get("topic_abstention_threshold", 0.38))
+            topic_conf < float(BUNDLE.get("topic_abstention_threshold", 0.41))
             or (
-                priority_conf < float(BUNDLE.get("priority_abstention_threshold", 0.49))
+                priority_conf < float(BUNDLE.get("priority_abstention_threshold", 0.87))
                 and override_note == "Ninguno"
             )
         )
@@ -262,7 +335,9 @@ def predict_ticket(title: str, body: str) -> dict:
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
+        "timestamp": datetime.now().strftime("%H:%M:%S"),
         "title": title,
+        "raw_text": raw_text,
         "clean_text": clean_text,
         "redacted": redacted,
         "topic": topic_pred,
@@ -278,27 +353,54 @@ def predict_ticket(title: str, body: str) -> dict:
     }
 
 
+def record_metric(res: dict):
+    st.session_state.metrics["total"] += 1
+    st.session_state.metrics["latencies_ms"].append(res["latency_ms"])
+    if res["needs_review"]:
+        st.session_state.metrics["review"] += 1
+    else:
+        st.session_state.metrics["auto"] += 1
+    if res["override_triggered"]:
+        st.session_state.metrics["overrides"] += 1
+    st.session_state.history.insert(
+        0,
+        {
+            "Hora": res["timestamp"],
+            "Ticket (anonimizado)": res["clean_text"][:75] + ("..." if len(res["clean_text"]) > 75 else ""),
+            "Categoría": res["topic"],
+            "Cola E-commerce": res["queue"],
+            "Prioridad": res["priority"].upper(),
+            "Decisión": "Revisión Humana" if res["needs_review"] else "Automático",
+            "Latencia (ms)": res["latency_ms"],
+        },
+    )
+
+
 # =============================================================================
-# 3. INTERFAZ PRINCIPAL (3 PESTAÑAS)
+# 4. CABECERA E INTERFAZ PRINCIPAL (4 PESTAÑAS)
 # =============================================================================
-st.title("🎫 Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana")
+st.title("🎫 Triage Inteligente de Tickets — Tienda Virtual Peruana")
 st.caption(
     "Prototipo de transferencia basado en ML calibrado (`victor-betus/github-issues-dataset`) · "
-    "Anonimización PII (Ley N° 29733 / GDPR) · Safety Override · Explicabilidad local · Monitoreo de drift"
+    "Anonimización PII (Ley N° 29733 / GDPR) · Safety Override · Explicabilidad Plotly · Monitoreo de Drift"
 )
 
 if DEMO_MODE:
     st.warning(
-        "**Modo Demo activo:** aún no se detecta `triage_bundle_v2.joblib` en el repositorio. "
-        "Ejecuta el notebook V2 en Colab y sube `triage_bundle_v2.joblib` a tu repo de GitHub para activar los modelos calibrados reales."
+        "**Modo Demo activo:** no se encontró `triage_bundle_v2.joblib` en el repositorio. "
+        "Sube el archivo generado por Colab para activar los modelos calibrados reales."
     )
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "1. Triaje en Vivo y Explicabilidad",
-    "2. Revisión Humana y Monitoreo de Drift",
-    "3. Ficha Técnica, Ética y Arquitectura",
+    "2. Triaje por Lote (CSV)",
+    "3. Revisión Humana y Monitoreo",
+    "4. Ficha Técnica y Ética (Model Card)",
 ])
 
+# -----------------------------------------------------------------------------
+# PESTAÑA 1: TRIAJE INDIVIDUAL EN VIVO + EXPLICABILIDAD PLOTLY + PII ANTES/DESPUÉS
+# -----------------------------------------------------------------------------
 with tab1:
     col_in, col_out = st.columns([5, 7], gap="large")
 
@@ -313,7 +415,7 @@ with tab1:
         body_in = st.text_area(
             "Descripción del ticket",
             value=default_body,
-            height=170,
+            height=175,
             placeholder="Describe el problema técnico, error o solicitud...",
         )
         analyze_btn = st.button("Analizar y Clasificar Ticket", type="primary", use_container_width=True)
@@ -324,35 +426,43 @@ with tab1:
             else:
                 res = predict_ticket(title_in, body_in)
                 st.session_state.last_result = res
-                st.session_state.metrics["total"] += 1
-                st.session_state.metrics["latencies_ms"].append(res["latency_ms"])
-                if res["needs_review"]:
-                    st.session_state.metrics["review"] += 1
-                else:
-                    st.session_state.metrics["auto"] += 1
-                if res["override_triggered"]:
-                    st.session_state.metrics["overrides"] += 1
+                record_metric(res)
 
     with col_out:
         res = st.session_state.last_result
         if res is None:
             st.info("Selecciona un ejemplo o escribe un ticket a la izquierda y haz clic en **Analizar y Clasificar Ticket**.")
         else:
-            if res["needs_review"]:
-                st.warning("🟡 **DECISIÓN: DERIVAR A REVISIÓN HUMANA** (Confianza calibrada por debajo del umbral de abstención)")
-            else:
-                st.success("🟢 **DECISIÓN: ENRUTAMIENTO AUTOMÁTICO**")
+            pill = (
+                '<span class="status-pill-review">🟡 DERIVAR A REVISIÓN HUMANA (Abstención)</span>'
+                if res["needs_review"]
+                else '<span class="status-pill-auto">🟢 ENRUTAMIENTO AUTOMÁTICO</span>'
+            )
+            override_pill = (
+                '<span class="status-pill-override">🛡️ SAFETY OVERRIDE ACTIVO</span>'
+                if res["override_triggered"]
+                else ""
+            )
+            st.markdown(f"{pill}{override_pill}", unsafe_allow_html=True)
+            st.write("")
 
             m1, m2, m3 = st.columns(3)
             m1.metric("Categoría (topic)", res["topic"])
             m2.metric("Prioridad", res["priority"].upper())
             m3.metric("Latencia", f"{res['latency_ms']} ms")
 
-            st.markdown(f"**Cola Tienda Virtual:** {res['queue']}")
-            st.markdown(f"**SLA sugerido:** {res['sla']}")
-            st.markdown(f"**Capa híbrida / Safety Override:** {res['override_note']}")
             pii_txt = ", ".join(res["redacted"]) if res["redacted"] else "Sin datos personales detectados"
-            st.markdown(f"**Privacidad (Ley N° 29733):** {pii_txt}")
+            st.markdown(
+                f"""
+                <div class="info-card">
+                    <b>Cola Tienda Virtual:</b> {res['queue']}<br>
+                    <b>SLA sugerido:</b> {res['sla']}<br>
+                    <b>Capa híbrida / Riesgo:</b> {res['override_note']}<br>
+                    <b>Privacidad (Ley N° 29733):</b> {pii_txt}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
             c_p1, c_p2 = st.columns(2)
             with c_p1:
@@ -366,30 +476,86 @@ with tab1:
                     prob = res["priority_probs"].get(cls_name, 0.0)
                     st.progress(min(max(prob, 0.0), 1.0), text=f"{cls_name.upper()}: {prob:.1%}")
 
+            with st.expander("🔒 Ver comparación Antes vs. Después de anonimización PII (Ley N° 29733)"):
+                p_col1, p_col2 = st.columns(2)
+                with p_col1:
+                    st.caption("Texto original ingresado")
+                    st.code(res["raw_text"], language="text")
+                with p_col2:
+                    st.caption("Texto anonimizado recibido por el modelo")
+                    st.code(res["clean_text"], language="text")
+
     if st.session_state.last_result is not None:
-        st.subheader("Explicabilidad Local en Tiempo Real (Contribución de Términos)")
+        st.subheader("Explicabilidad Local Interactiva (Contribución de Términos)")
         res = st.session_state.last_result
         e1, e2 = st.columns(2)
         with e1:
-            fig_t = build_explanation_plot(
+            fig_t = build_plotly_explanation(
                 res["clean_text"],
                 None if DEMO_MODE else BUNDLE.get("topic_explainer_lr"),
                 res["topic"],
-                f"Contribución local — Categoría: {res['topic']}",
+                f"Categoría predicha: {res['topic']}",
             )
-            st.pyplot(fig_t)
-            plt.close(fig_t)
+            st.plotly_chart(fig_t, use_container_width=True)
         with e2:
-            fig_p = build_explanation_plot(
+            fig_p = build_plotly_explanation(
                 res["clean_text"],
                 None if DEMO_MODE else BUNDLE.get("priority_explainer_lr"),
                 res["priority"],
-                f"Contribución local — Prioridad: {res['priority']}",
+                f"Prioridad predicha: {res['priority'].upper()}",
             )
-            st.pyplot(fig_p)
-            plt.close(fig_p)
+            st.plotly_chart(fig_p, use_container_width=True)
 
+# -----------------------------------------------------------------------------
+# PESTAÑA 2: TRIAJE POR LOTE (CSV) — ESCALABILIDAD OPERATIVA
+# -----------------------------------------------------------------------------
 with tab2:
+    st.subheader("Clasificación Masiva de Tickets (Lote CSV)")
+    st.write(
+        "Sube un archivo CSV con columnas `title` y `body` para clasificar múltiples tickets en milisegundos, "
+        "aplicar anonimización PII automáticamente y descargar la tabla enrutada."
+    )
+    st.download_button(
+        "📥 Descargar plantilla CSV de ejemplo (4 tickets)",
+        data=SAMPLE_BATCH_CSV.encode("utf-8"),
+        file_name="plantilla_tickets_ejemplo.csv",
+        mime="text/csv",
+    )
+
+    uploaded_csv = st.file_uploader("Subir archivo CSV de tickets", type=["csv"])
+    if uploaded_csv is not None:
+        df_in = pd.read_csv(uploaded_csv)
+        if not {"title", "body"}.issubset(set(df_in.columns)):
+            st.error("El archivo CSV debe contener al menos las columnas `title` y `body`.")
+        else:
+            t_start = time.perf_counter()
+            rows_out = []
+            for _, row in df_in.iterrows():
+                r = predict_ticket(str(row.get("title", "")), str(row.get("body", "")))
+                rows_out.append({
+                    "ticket_anonimizado": r["clean_text"][:100],
+                    "topic": r["topic"],
+                    "cola_ecommerce": r["queue"],
+                    "priority": r["priority"].upper(),
+                    "decision": "REVISIÓN HUMANA" if r["needs_review"] else "AUTOMÁTICO",
+                    "safety_override": "SÍ" if r["override_triggered"] else "NO",
+                    "latencia_ms": r["latency_ms"],
+                })
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            df_out = pd.DataFrame(rows_out)
+            st.success(f"✅ {len(df_out)} tickets clasificados en {total_ms} ms totales.")
+            st.dataframe(df_out, use_container_width=True)
+            st.download_button(
+                "📤 Descargar resultados clasificados (CSV)",
+                data=df_out.to_csv(index=False).encode("utf-8"),
+                file_name="tickets_clasificados_triage.csv",
+                mime="text/csv",
+            )
+
+# -----------------------------------------------------------------------------
+# PESTAÑA 3: REVISIÓN HUMANA, HISTORIAL DE SESIÓN Y MONITOREO DE DRIFT
+# -----------------------------------------------------------------------------
+with tab3:
     st.subheader("Monitoreo Operativo en Vivo (Sesión Actual)")
     m = st.session_state.metrics
     total = m["total"]
@@ -400,13 +566,17 @@ with tab2:
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Tickets procesados", total)
     k2.metric("Enrutamiento automático", f"{auto_pct:.1f}%")
-    k3.metric("Revisión humana (abstención)", f"{rev_pct:.1f}%")
+    k3.metric("Revisión humana", f"{rev_pct:.1f}%")
     k4.metric("Latencia mediana", f"{med_lat:.2f} ms")
+
+    if st.session_state.history:
+        st.markdown("**Historial reciente de la sesión**")
+        st.dataframe(pd.DataFrame(st.session_state.history), use_container_width=True, hide_index=True)
 
     st.subheader("Registro de Feedback Humano (Control de Concept Drift)")
     st.write(
-        "Cuando un agente revisa un ticket derivado o corrige una predicción, el registro se anonimiza "
-        "automáticamente y se guarda para medir el acuerdo humano real y alimentar futuros reentrenamientos."
+        "Cuando un agente revisa un ticket derivado o corrige una predicción, el texto se anonimiza "
+        "y se guarda para monitorear degradación (*drift*) y alimentar futuros reentrenamientos."
     )
 
     last_res = st.session_state.last_result
@@ -416,19 +586,23 @@ with tab2:
             true_topic = st.selectbox(
                 "Categoría real validada por el agente",
                 list(DEFAULT_QUEUE_MAP.keys()),
-                index=list(DEFAULT_QUEUE_MAP.keys()).index(last_res["topic"]) if last_res and last_res["topic"] in DEFAULT_QUEUE_MAP else 1,
+                index=list(DEFAULT_QUEUE_MAP.keys()).index(last_res["topic"])
+                if last_res and last_res["topic"] in DEFAULT_QUEUE_MAP
+                else 1,
             )
         with f_col2:
             true_priority = st.selectbox(
                 "Prioridad real validada por el agente",
                 ["low", "medium", "high"],
-                index=["low", "medium", "high"].index(last_res["priority"]) if last_res and last_res["priority"] in ["low", "medium", "high"] else 1,
+                index=["low", "medium", "high"].index(last_res["priority"])
+                if last_res and last_res["priority"] in ["low", "medium", "high"]
+                else 1,
             )
         comment = st.text_input("Observación opcional del agente", placeholder="Ej: Incidente en pasarela de pagos durante campaña")
         submitted = st.form_submit_button("Guardar Feedback Humano", type="primary")
 
         if submitted:
-            clean_title, _ = clean_and_anonymize_text(last_res["title"] if last_res else "Ticket manual", "")
+            _, clean_title, _ = clean_and_anonymize_text(last_res["title"] if last_res else "Ticket manual", "")
             pred_t = last_res["topic"] if last_res else "N/A"
             pred_p = last_res["priority"] if last_res else "N/A"
             row = {
@@ -444,11 +618,11 @@ with tab2:
             }
             df_row = pd.DataFrame([row])
             df_row.to_csv(FEEDBACK_LOG_PATH, mode="a", header=not FEEDBACK_LOG_PATH.exists(), index=False)
-            st.success("Feedback anonimizado guardado correctamente.")
+            st.success("✅ Feedback anonimizado guardado correctamente.")
 
     if FEEDBACK_LOG_PATH.exists():
         df_fb = pd.read_csv(FEEDBACK_LOG_PATH)
-        st.dataframe(df_fb.tail(15), use_container_width=True)
+        st.dataframe(df_fb.tail(15), use_container_width=True, hide_index=True)
         st.download_button(
             "Descargar log completo de feedback (CSV)",
             data=df_fb.to_csv(index=False).encode("utf-8"),
@@ -456,15 +630,59 @@ with tab2:
             mime="text/csv",
         )
 
-with tab3:
+# -----------------------------------------------------------------------------
+# PESTAÑA 4: FICHA TÉCNICA, ÉTICA Y MÉTRICAS EN TABLAS LIMPIAS (MODEL CARD)
+# -----------------------------------------------------------------------------
+with tab4:
     st.subheader("Arquitectura de Despliegue y Controles Éticos")
     st.markdown(
         """- **Plataforma de despliegue:** Streamlit Community Cloud (100% gratuito, conectado vía CI/CD automático a GitHub).
 - **Integración empresarial:** La función `predict_ticket()` está desacoplada de la capa visual, permitiendo empaquetarse como microservicio REST (`FastAPI`) para conectarse con Zendesk, Jira Service Management o el backend de la tienda virtual peruana.
 - **Privacidad desde el diseño (Ley N° 29733 — Perú y GDPR):** correos electrónicos, IPs, URLs, tokens y menciones `@usuario` se anonimizan antes de entrar al vectorizador TF-IDF y antes de guardarse en el log de feedback.
 - **Supervisión humana (*Human-in-the-Loop*):** cualquier ticket cuya probabilidad calibrada caiga por debajo del umbral de abstención se deriva automáticamente a un agente humano.
-- **Limitación conocida (Transferencia de dominio):** el modelo base fue entrenado sobre tickets técnicos en inglés (`victor-betus/github-issues-dataset`). Para operación productiva en español en una tienda virtual peruana, se recomienda reentrenamiento incremental con el log de feedback de la Pestaña 2."""
+- **Limitación conocida (Transferencia de dominio):** el modelo base fue entrenado sobre tickets técnicos en inglés (`victor-betus/github-issues-dataset`). Para operación productiva en español en una tienda virtual peruana, se recomienda reentrenamiento incremental con el log de feedback de la Pestaña 3."""
     )
+
     if not DEMO_MODE and "metrics_summary" in BUNDLE:
-        st.subheader("Métricas del modelo cargado (`triage_bundle_v2.joblib`)")
-        st.json(BUNDLE["metrics_summary"])
+        ms = BUNDLE["metrics_summary"]
+        st.subheader("Resumen Ejecutivo de Métricas en Prueba (Test = 3,750 tickets)")
+
+        for task_key, label_es in [("topic", "Categoría Técnica (topic — 9 clases)"), ("priority", "Prioridad (priority — 3 clases)")]:
+            if task_key not in ms:
+                continue
+            tm = ms[task_key]
+            std = tm["test_metrics_standard"]
+            st.markdown(f"#### {label_es} · Ganador: `{tm['winner_model']}`")
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Accuracy (Test)", f"{std['accuracy']:.2%}")
+            c2.metric("ROC-AUC Macro", f"{std.get('roc_auc_macro', 0):.4f}")
+            c3.metric("Brier Score", f"{std.get('brier_score_macro', 0):.4f}")
+            c4.metric("Acc. Automática", f"{tm['accuracy_auto_only']:.2%}", f"{tm['auto_coverage_pct']}% cob.")
+            c5.metric("Latencia Mediana", f"{tm['latency_median_ms']} ms")
+
+            if task_key == "priority" and "test_metrics_hybrid" in tm:
+                hyb = tm["test_metrics_hybrid"]
+                st.info(
+                    f"**Efecto de la Capa Híbrida (Umbral de riesgo `{tm.get('high_risk_threshold')}` + Safety Override):** "
+                    f"Recall(`high`) subió de **{std.get('recall_high', 0):.1%}** a **{hyb.get('recall_high', 0):.1%}** "
+                    f"y F1-Macro de **{std['f1_macro']:.4f}** a **{hyb['f1_macro']:.4f}**."
+                )
+
+            # Tabla limpia de métricas por clase
+            rep = tm.get("classification_report_dict", {})
+            rows_cls = []
+            for cls_name in tm.get("classes", []):
+                if cls_name in rep:
+                    r_cls = rep[cls_name]
+                    rows_cls.append({
+                        "Clase": cls_name,
+                        "Precision": round(r_cls["precision"], 4),
+                        "Recall": round(r_cls["recall"], 4),
+                        "F1-Score": round(r_cls["f1-score"], 4),
+                        "Soporte": int(r_cls["support"]),
+                    })
+            if rows_cls:
+                st.dataframe(pd.DataFrame(rows_cls), use_container_width=True, hide_index=True)
+
+        with st.expander("🔍 Ver metadatos técnicos completos en JSON (Avanzado)"):
+            st.json(ms)
