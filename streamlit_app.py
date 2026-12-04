@@ -1,12 +1,12 @@
 """
-Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana (Prototipo ML V2.2)
+Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana (Prototipo ML V2.3)
 Despliegue 100% gratuito en Streamlit Community Cloud (https://share.streamlit.io).
 
-Mejoras V2.2:
-- Soporte bilingüe ES -> EN automático (traducción gratuita con fallback seguro) para tickets en español.
-- Gráficas Plotly con fondo de tarjeta diferenciado, cuadrícula clara y valores numéricos directos en cada barra.
-- Comparador en vivo "Antes vs. Después" de anonimización PII (Ley N° 29733 / GDPR).
-- Triaje por lote (CSV), historial de sesión, monitoreo de drift y Model Card ejecutiva.
+Mejoras V2.3:
+- Aclaración visual explícita cuando la Capa Híbrida (Safety Override / umbral de riesgo) escala
+  la prioridad operativa por encima de la probabilidad base del modelo ML (sin aparente contradicción).
+- Gráficas Plotly con márgenes ampliados y automargin=True para ver leyendas y ejes completos.
+- Catálogo ampliado de 8 ejemplos en Español e Inglés + opción "Otro (Simulación en vivo)".
 """
 
 from datetime import datetime
@@ -39,7 +39,7 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 1.6rem; padding-bottom: 2rem; }
+    .block-container { padding-top: 1.6rem; padding-bottom: 2.2rem; }
     div[data-testid="stMetric"] {
         background: rgba(255, 255, 255, 0.03);
         border: 1px solid rgba(148, 163, 184, 0.22);
@@ -118,23 +118,40 @@ DEFAULT_SLA_MAP = {
     "low": "Estándar — Respuesta <= 24 horas (Atención regular)",
 }
 
+# Catálogo ampliado: Español, Inglés y opción "Otro" para simulación en vivo
 EXAMPLES = {
-    "Seleccionar un ejemplo...": ("", ""),
-    "1. [ES] Caída de pasarela de pagos + XSS (Crítico)": (
+    "✏️ Otro (Escribir ticket personalizado para simulación)": ("", ""),
+    "1. [ES] Caída de pagos + XSS (Crítico / Safety Override)": (
         "Caída total de pasarela de pagos y vulnerabilidad XSS en el carrito",
         "Varios clientes reportan que no pueden finalizar el checkout con Visa desde la IP 190.235.42.18. Hay un fallo XSS en cupones. Escribir a soporte@tienda.pe o @admin_pagos.",
     ),
-    "2. [ES] Lentitud y consumo de memoria en catálogo": (
+    "2. [ES] Lentitud y fuga de memoria en catálogo": (
         "Carga muy lenta y fuga de memoria al filtrar productos en el catálogo",
         "Al filtrar más de 200 productos la página presenta latencia severa (>8s) y consume demasiada memoria en celulares.",
     ),
-    "3. [EN] Solicitud de mejora UX (Yape/Plin)": (
-        "Add dark mode and Yape/Plin QR quick button on checkout",
-        "Feature proposal to improve conversion rate and usability for Peruvian e-commerce buyers.",
+    "3. [ES] Solicitud de botón rápido Yape/Plin (Mejora UX)": (
+        "Agregar modo oscuro y botón de pago rápido con QR de Yape y Plin",
+        "Propuesta de nueva funcionalidad para mejorar la experiencia de compra y conversión en la tienda virtual peruana.",
     ),
     "4. [ES] Ticket ambiguo (activa Revisión Humana)": (
         "Problema general en mi cuenta",
         "Algo se ve raro desde ayer en la plataforma, por favor revisar cuando puedan.",
+    ),
+    "5. [EN] Checkout crash + XSS vulnerability (Safety Override)": (
+        "Checkout payment gateway crash and XSS vulnerability on cart page",
+        "Multiple customers report checkout down when paying with Visa card from IP 190.235.42.18. Logs show XSS vector in coupon field. Contact soporte@tienda.pe or @admin_pagos.",
+    ),
+    "6. [EN] Slow product search & memory leak (Performance)": (
+        "Slow loading time and high memory usage on product search catalog",
+        "Filtering more than 200 items causes severe latency (>8s) and browser memory leak on mobile devices.",
+    ),
+    "7. [EN] Webhook configuration guide (Documentation)": (
+        "How to configure webhook retry intervals in documentation?",
+        "I checked the README guide at https://docs.tienda.pe/webhooks but cannot find an example for retrying order status webhooks.",
+    ),
+    "8. [EN] Ambiguous ticket (triggers Human Review)": (
+        "General issue with account",
+        "Something seems strange since yesterday on the platform, please check when possible.",
     ),
 }
 
@@ -204,7 +221,6 @@ def clean_and_anonymize_text(title: str, body: str) -> tuple[str, str, list[str]
 
 
 def translate_if_spanish(clean_text: str, enable_translation: bool) -> tuple[str, bool]:
-    """Si detecta español y está habilitado, traduce al inglés preservando marcadores PII."""
     if not enable_translation or not HAS_TRANSLATOR or not clean_text:
         return clean_text, False
     if not RE_SPANISH_HINTS.search(clean_text):
@@ -219,7 +235,7 @@ def translate_if_spanish(clean_text: str, enable_translation: bool) -> tuple[str
 
 
 def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, title_plot: str):
-    """Gráfica Plotly con fondo de tarjeta diferenciado, cuadrícula clara y etiquetas en barra."""
+    """Gráfica Plotly con fondo diferenciado, etiquetas en barra y leyendas 100% visibles."""
     fig = go.Figure()
     card_bg = "#131b2e"
     plot_bg = "#1a243b"
@@ -231,7 +247,7 @@ def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, ti
             font=dict(size=13, color="#cbd5e1"),
         )
         fig.update_layout(
-            height=340, paper_bgcolor=card_bg, plot_bgcolor=plot_bg,
+            height=380, paper_bgcolor=card_bg, plot_bgcolor=plot_bg,
             xaxis=dict(visible=False), yaxis=dict(visible=False),
         )
         return fig
@@ -255,7 +271,7 @@ def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, ti
             font=dict(size=13, color="#cbd5e1"),
         )
         fig.update_layout(
-            height=340, paper_bgcolor=card_bg, plot_bgcolor=plot_bg,
+            height=380, paper_bgcolor=card_bg, plot_bgcolor=plot_bg,
             xaxis=dict(visible=False), yaxis=dict(visible=False),
         )
         return fig
@@ -269,9 +285,9 @@ def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, ti
     labels = [f"{v:+.3f}" for v in top_vals]
 
     max_abs = float(np.max(np.abs(top_vals))) if len(top_vals) else 0.1
-    pad = max_abs * 0.28
-    x_min = min(0.0, float(np.min(top_vals))) - (pad if float(np.min(top_vals)) < 0 else max_abs * 0.05)
-    x_max = max(0.0, float(np.max(top_vals))) + (pad if float(np.max(top_vals)) > 0 else max_abs * 0.05)
+    pad = max_abs * 0.34
+    x_min = min(0.0, float(np.min(top_vals))) - (pad if float(np.min(top_vals)) < 0 else max_abs * 0.08)
+    x_max = max(0.0, float(np.max(top_vals))) + (pad if float(np.max(top_vals)) > 0 else max_abs * 0.08)
 
     fig.add_trace(
         go.Bar(
@@ -281,31 +297,34 @@ def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, ti
             marker=dict(color=colors, line=dict(color="rgba(255,255,255,0.18)", width=0.8)),
             text=labels,
             textposition="outside",
-            textfont=dict(size=11, color="#e2e8f0"),
+            textfont=dict(size=11.5, color="#e2e8f0"),
             cliponaxis=False,
             hovertemplate="<b>%{y}</b><br>Contribución exacta: %{x:+.4f}<extra></extra>",
         )
     )
     fig.add_vline(x=0, line_width=1.4, line_color="#94a3b8")
     fig.update_layout(
-        title=dict(text=title_plot, font=dict(size=14.5, color="#f8fafc"), x=0.03),
-        xaxis_title="Contribución local (+ favorece / − penaliza)",
+        title=dict(text=title_plot, font=dict(size=14.5, color="#f8fafc"), x=0.03, y=0.96),
+        xaxis_title="Contribución local (+ favorece / − penaliza la clase)",
         yaxis_title="",
-        height=370,
-        margin=dict(l=16, r=28, t=48, b=44),
+        height=410,
+        margin=dict(l=24, r=42, t=54, b=66),
         paper_bgcolor=card_bg,
         plot_bgcolor=plot_bg,
         font=dict(color="#e2e8f0"),
         xaxis=dict(
             range=[x_min, x_max],
+            automargin=True,
             showgrid=True,
-            gridcolor="rgba(148, 163, 184, 0.25)",
+            gridcolor="rgba(148, 163, 184, 0.26)",
             gridwidth=1,
             zeroline=False,
+            title_standoff=14,
             tickfont=dict(color="#cbd5e1", size=11),
-            title_font=dict(color="#cbd5e1", size=11.5),
+            title_font=dict(color="#cbd5e1", size=12),
         ),
         yaxis=dict(
+            automargin=True,
             showgrid=True,
             gridcolor="rgba(148, 163, 184, 0.10)",
             tickfont=dict(color="#f1f5f9", size=11.5),
@@ -331,6 +350,7 @@ def predict_ticket(title: str, body: str, auto_translate: bool = True) -> dict:
         else:
             topic_pred, topic_probs = "feature_request", {"feature_request": 0.55, "question": 0.25, "other": 0.20}
 
+        ml_priority_pred = "medium"
         priority_pred = "high" if override_triggered else "medium"
         priority_probs = (
             {"high": 0.85, "medium": 0.10, "low": 0.05}
@@ -339,6 +359,7 @@ def predict_ticket(title: str, body: str, auto_translate: bool = True) -> dict:
         )
         needs_review = max(topic_probs.values()) < 0.60
         override_note = "Safety Override activado (modo demo)" if override_triggered else "Ninguno"
+        escalated_by_hybrid = override_triggered
         queue_name = DEFAULT_QUEUE_MAP.get(topic_pred, "Mesa de Ayuda General")
         sla_text = DEFAULT_SLA_MAP.get(priority_pred, "")
     else:
@@ -355,17 +376,21 @@ def predict_ticket(title: str, body: str, auto_translate: bool = True) -> dict:
         p_proba_arr = p_model.predict_proba([model_text])[0]
         p_classes = list(p_model.classes_)
         p_idx = int(np.argmax(p_proba_arr))
-        priority_pred = str(p_classes[p_idx])
+        ml_priority_pred = str(p_classes[p_idx])
+        priority_pred = ml_priority_pred
         priority_conf = float(p_proba_arr[p_idx])
         priority_probs = {str(c): float(p) for c, p in zip(p_classes, p_proba_arr)}
 
         high_prob = priority_probs.get("high", 0.0)
         override_note = "Ninguno"
+        escalated_by_hybrid = False
         if override_triggered:
             priority_pred = "high"
+            escalated_by_hybrid = (ml_priority_pred != "high")
             override_note = "Safety Override activado (incidente crítico de seguridad/pagos)"
         elif high_prob >= float(BUNDLE.get("priority_high_threshold", 0.08)):
             priority_pred = "high"
+            escalated_by_hybrid = (ml_priority_pred != "high")
             override_note = (
                 f"Umbral orientado a riesgo (P(high)={high_prob:.1%} >= "
                 f"{BUNDLE['priority_high_threshold']:.1%})"
@@ -394,8 +419,10 @@ def predict_ticket(title: str, body: str, auto_translate: bool = True) -> dict:
         "redacted": redacted,
         "topic": topic_pred,
         "topic_probs": topic_probs,
+        "ml_priority": ml_priority_pred,
         "priority": priority_pred,
         "priority_probs": priority_probs,
+        "escalated_by_hybrid": escalated_by_hybrid,
         "queue": queue_name,
         "sla": sla_text,
         "needs_review": needs_review,
@@ -458,18 +485,22 @@ with tab1:
     col_in, col_out = st.columns([5, 7], gap="large")
 
     with col_in:
-        selected_ex = st.selectbox("Cargar ticket de ejemplo:", list(EXAMPLES.keys()))
+        selected_ex = st.selectbox("Cargar ticket de ejemplo o simular uno propio:", list(EXAMPLES.keys()))
         default_title, default_body = EXAMPLES[selected_ex]
+        is_custom = selected_ex.startswith("✏️")
+        if is_custom:
+            st.caption("Modo simulación libre: escribe abajo cualquier ticket real en español o inglés.")
+
         title_in = st.text_input(
             "Título del ticket (español o inglés)",
             value=default_title,
-            placeholder="Ej: Error al pagar con tarjeta Visa en el checkout",
+            placeholder="Ej: Error 500 al pagar con tarjeta Visa en el checkout",
         )
         body_in = st.text_area(
             "Descripción del ticket",
             value=default_body,
             height=165,
-            placeholder="Describe el problema técnico, error o solicitud...",
+            placeholder="Describe el problema técnico, error, síntomas o solicitud del cliente...",
         )
         auto_translate = st.checkbox(
             "🌐 Traducir automáticamente tickets en español al idioma del modelo (ES → EN)",
@@ -489,7 +520,7 @@ with tab1:
     with col_out:
         res = st.session_state.last_result
         if res is None:
-            st.info("Selecciona un ejemplo (en español o inglés) o escribe un ticket a la izquierda y haz clic en **Analizar y Clasificar Ticket**.")
+            st.info("Selecciona un ejemplo (ES/EN) o elige **✏️ Otro** para escribir tu propio ticket y pulsa **Analizar y Clasificar Ticket**.")
         else:
             pill = (
                 '<span class="status-pill-review">🟡 DERIVAR A REVISIÓN HUMANA (Abstención)</span>'
@@ -506,7 +537,8 @@ with tab1:
 
             m1, m2, m3 = st.columns(3)
             m1.metric("Categoría (topic)", res["topic"])
-            m2.metric("Prioridad", res["priority"].upper())
+            prio_delta = f"Escalado desde {res['ml_priority'].upper()}" if res["escalated_by_hybrid"] else None
+            m2.metric("Prioridad Operativa", res["priority"].upper(), delta=prio_delta, delta_color="inverse" if prio_delta else "off")
             m3.metric("Latencia", f"{res['latency_ms']} ms")
 
             pii_txt = ", ".join(res["redacted"]) if res["redacted"] else "Sin datos personales detectados"
@@ -526,15 +558,20 @@ with tab1:
 
             c_p1, c_p2 = st.columns(2)
             with c_p1:
-                st.markdown("**Probabilidades calibradas — Categoría (Top 4)**")
+                st.markdown("**Probabilidades calibradas (ML) — Categoría (Top 4)**")
                 top_t = sorted(res["topic_probs"].items(), key=lambda x: x[1], reverse=True)[:4]
                 for cls_name, prob in top_t:
                     st.progress(min(max(prob, 0.0), 1.0), text=f"{cls_name}: {prob:.1%}")
             with c_p2:
-                st.markdown("**Probabilidades calibradas — Prioridad**")
+                st.markdown("**Probabilidades base del modelo ML — Prioridad**")
                 for cls_name in ["high", "medium", "low"]:
                     prob = res["priority_probs"].get(cls_name, 0.0)
                     st.progress(min(max(prob, 0.0), 1.0), text=f"{cls_name.upper()}: {prob:.1%}")
+                if res["escalated_by_hybrid"]:
+                    st.caption(
+                        f"⚡ *Nota:* El modelo ML base estimó **{res['ml_priority'].upper()}** por el desbalanceo histórico (89.4% LOW), "
+                        f"pero la **Capa Híbrida** escaló la prioridad operativa final a **{res['priority'].upper()}**."
+                    )
 
             with st.expander("🔒 Ver pipeline de texto: Original → Anonimizado (PII) → Entrada del Modelo"):
                 p_col1, p_col2 = st.columns(2)
@@ -562,7 +599,7 @@ with tab1:
                 res["model_text"],
                 None if DEMO_MODE else BUNDLE.get("priority_explainer_lr"),
                 res["priority"],
-                f"Prioridad predicha: {res['priority'].upper()}",
+                f"Prioridad evaluada: {res['priority'].upper()}",
             )
             st.plotly_chart(fig_p, use_container_width=True)
 
