@@ -1,13 +1,12 @@
 """
-Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana (Prototipo ML V2.1)
+Triage Inteligente de Tickets de Soporte — Tienda Virtual Peruana (Prototipo ML V2.2)
 Despliegue 100% gratuito en Streamlit Community Cloud (https://share.streamlit.io).
 
-Mejoras V2.1:
-- Identidad visual SaaS moderna (tarjetas KPI, badges de estado y estilo limpio).
-- Gráficas interactivas de explicabilidad local con Plotly (fondo transparente y tooltips).
+Mejoras V2.2:
+- Soporte bilingüe ES -> EN automático (traducción gratuita con fallback seguro) para tickets en español.
+- Gráficas Plotly con fondo de tarjeta diferenciado, cuadrícula clara y valores numéricos directos en cada barra.
 - Comparador en vivo "Antes vs. Después" de anonimización PII (Ley N° 29733 / GDPR).
-- Triaje por lote (carga de CSV + descarga de resultados) e historial de sesión.
-- Model Card ejecutiva en Pestaña 3 (tarjetas + tablas por clase + JSON colapsable).
+- Triaje por lote (CSV), historial de sesión, monitoreo de drift y Model Card ejecutiva.
 """
 
 from datetime import datetime
@@ -20,6 +19,12 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+
+try:
+    from deep_translator import GoogleTranslator
+    HAS_TRANSLATOR = True
+except Exception:
+    HAS_TRANSLATOR = False
 
 # =============================================================================
 # 1. CONFIGURACIÓN DE PÁGINA Y ESTILOS VISUALES
@@ -34,7 +39,6 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Mejora tipográfica y tarjetas limpias */
     .block-container { padding-top: 1.6rem; padding-bottom: 2rem; }
     div[data-testid="stMetric"] {
         background: rgba(255, 255, 255, 0.03);
@@ -84,12 +88,16 @@ RE_IP = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 RE_HEX_HASH = re.compile(r"\b[0-9a-f]{16,}\b", flags=re.IGNORECASE)
 RE_CODE_BLOCK = re.compile(r"```[\s\S]*?```")
 RE_WHITESPACE = re.compile(r"\s+")
+RE_SPANISH_HINTS = re.compile(
+    r"[áéíóúñ¿¡]|\b(el|la|los|las|de|del|que|para|por|con|sin|cuando|error en|no funciona|pago|carrito|lento|caida|usuario|cliente|tienda|cuenta)\b",
+    flags=re.IGNORECASE,
+)
 
 DEFAULT_SAFETY_PATTERNS = [
     r"\bcve-\d{4}-\d+\b",
     r"\b(remote code execution|rce|sql injection|sqli|xss|csrf|arbitrary code|privilege escalation)\b",
     r"\b(data breach|credential leak|password leak|security vulnerability|critical vulnerability)\b",
-    r"\b(production down|service outage|checkout down|payment gateway down|cannot checkout|cobro duplicado|caida total)\b",
+    r"\b(production down|service outage|checkout down|payment gateway down|cannot checkout|cobro duplicado|caida total|fuga de datos|vulnerabilidad)\b",
 ]
 
 DEFAULT_QUEUE_MAP = {
@@ -112,30 +120,30 @@ DEFAULT_SLA_MAP = {
 
 EXAMPLES = {
     "Seleccionar un ejemplo...": ("", ""),
-    "1. Caída de pagos + XSS (Crítico / Safety Override)": (
-        "Checkout payment gateway crash and XSS vulnerability on cart page",
-        "Multiple customers report checkout down when paying with Visa card from IP 190.235.42.18. Logs show XSS vector in coupon field. Contact soporte@tienda.pe or @admin_pagos.",
+    "1. [ES] Caída de pasarela de pagos + XSS (Crítico)": (
+        "Caída total de pasarela de pagos y vulnerabilidad XSS en el carrito",
+        "Varios clientes reportan que no pueden finalizar el checkout con Visa desde la IP 190.235.42.18. Hay un fallo XSS en cupones. Escribir a soporte@tienda.pe o @admin_pagos.",
     ),
-    "2. Lentitud y fuga de memoria en catálogo": (
-        "Slow loading time and high memory usage on product search catalog",
-        "Filtering more than 200 items causes severe latency (>8s) and browser memory leak on mobile devices.",
+    "2. [ES] Lentitud y consumo de memoria en catálogo": (
+        "Carga muy lenta y fuga de memoria al filtrar productos en el catálogo",
+        "Al filtrar más de 200 productos la página presenta latencia severa (>8s) y consume demasiada memoria en celulares.",
     ),
-    "3. Solicitud de mejora UX (Yape/Plin)": (
+    "3. [EN] Solicitud de mejora UX (Yape/Plin)": (
         "Add dark mode and Yape/Plin QR quick button on checkout",
         "Feature proposal to improve conversion rate and usability for Peruvian e-commerce buyers.",
     ),
-    "4. Consulta de documentación / Webhooks": (
-        "How to configure webhook retry intervals in documentation?",
-        "I checked the README guide at https://docs.tienda.pe/webhooks but cannot find an example for retrying order status webhooks.",
+    "4. [ES] Ticket ambiguo (activa Revisión Humana)": (
+        "Problema general en mi cuenta",
+        "Algo se ve raro desde ayer en la plataforma, por favor revisar cuando puedan.",
     ),
 }
 
 SAMPLE_BATCH_CSV = (
     "title,body\n"
-    '"Checkout payment gateway down on Visa","Customers cannot checkout since 10:00 AM, contact pagos@tienda.pe"\n'
-    '"High memory leak on search filters","Catalog page freezes after applying 5 filters on Android"\n'
-    '"Add Yape QR option in cart","Feature request to add instant Yape payment button"\n'
-    '"How to reset API webhook docs","Where is the documentation example for order webhooks?"\n'
+    '"Caída de pagos con Visa en checkout","Varios clientes no pueden pagar, contactar pagos@tienda.pe"\n'
+    '"Lentitud extrema al filtrar catálogo","La búsqueda demora más de 10 segundos y consume mucha memoria"\n'
+    '"Agregar botón rápido de Yape QR","Propuesta de nueva funcionalidad para mejorar la conversión"\n'
+    '"Cómo configurar webhooks en la guía","No encuentro ejemplos en la documentación para reintentos"\n'
 )
 
 
@@ -169,7 +177,7 @@ if "history" not in st.session_state:
 
 
 # =============================================================================
-# 3. LIMPIEZA PII, EXPLICABILIDAD PLOTLY E INFERENCIA
+# 3. LIMPIEZA PII, TRADUCCIÓN ES->EN, EXPLICABILIDAD PLOTLY E INFERENCIA
 # =============================================================================
 def clean_and_anonymize_text(title: str, body: str) -> tuple[str, str, list[str]]:
     raw = f"{(title or '').strip()}. {(body or '').strip()}".strip()
@@ -195,17 +203,35 @@ def clean_and_anonymize_text(title: str, body: str) -> tuple[str, str, list[str]
     return raw, text, redacted
 
 
+def translate_if_spanish(clean_text: str, enable_translation: bool) -> tuple[str, bool]:
+    """Si detecta español y está habilitado, traduce al inglés preservando marcadores PII."""
+    if not enable_translation or not HAS_TRANSLATOR or not clean_text:
+        return clean_text, False
+    if not RE_SPANISH_HINTS.search(clean_text):
+        return clean_text, False
+    try:
+        translated = GoogleTranslator(source="auto", target="en").translate(clean_text[:1500])
+        if translated and translated.strip():
+            return translated.strip(), True
+    except Exception:
+        pass
+    return clean_text, False
+
+
 def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, title_plot: str):
-    """Genera gráfico interactivo Plotly con fondo transparente y tooltips precisos."""
+    """Gráfica Plotly con fondo de tarjeta diferenciado, cuadrícula clara y etiquetas en barra."""
     fig = go.Figure()
+    card_bg = "#131b2e"
+    plot_bg = "#1a243b"
+
     if lr_pipeline is None:
         fig.add_annotation(
             text="Sube triage_bundle_v2.joblib para activar explicabilidad en vivo",
             xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
-            font=dict(size=13, color="#94a3b8"),
+            font=dict(size=13, color="#cbd5e1"),
         )
         fig.update_layout(
-            height=320, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            height=340, paper_bgcolor=card_bg, plot_bgcolor=plot_bg,
             xaxis=dict(visible=False), yaxis=dict(visible=False),
         )
         return fig
@@ -226,10 +252,10 @@ def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, ti
         fig.add_annotation(
             text="Sin términos coincidentes en el vocabulario TF-IDF",
             xref="paper", yref="paper", x=0.5, y=0.5, showarrow=False,
-            font=dict(size=13, color="#94a3b8"),
+            font=dict(size=13, color="#cbd5e1"),
         )
         fig.update_layout(
-            height=320, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            height=340, paper_bgcolor=card_bg, plot_bgcolor=plot_bg,
             xaxis=dict(visible=False), yaxis=dict(visible=False),
         )
         return fig
@@ -240,38 +266,62 @@ def build_plotly_explanation(clean_text: str, lr_pipeline, target_class: str, ti
     top_terms = terms[order]
     top_vals = contribs[order]
     colors = ["#14b8a6" if v >= 0 else "#f43f5e" for v in top_vals]
+    labels = [f"{v:+.3f}" for v in top_vals]
+
+    max_abs = float(np.max(np.abs(top_vals))) if len(top_vals) else 0.1
+    pad = max_abs * 0.28
+    x_min = min(0.0, float(np.min(top_vals))) - (pad if float(np.min(top_vals)) < 0 else max_abs * 0.05)
+    x_max = max(0.0, float(np.max(top_vals))) + (pad if float(np.max(top_vals)) > 0 else max_abs * 0.05)
 
     fig.add_trace(
         go.Bar(
             x=top_vals,
             y=top_terms,
             orientation="h",
-            marker=dict(color=colors, line=dict(width=0)),
-            hovertemplate="<b>%{y}</b><br>Contribución: %{x:+.4f}<extra></extra>",
+            marker=dict(color=colors, line=dict(color="rgba(255,255,255,0.18)", width=0.8)),
+            text=labels,
+            textposition="outside",
+            textfont=dict(size=11, color="#e2e8f0"),
+            cliponaxis=False,
+            hovertemplate="<b>%{y}</b><br>Contribución exacta: %{x:+.4f}<extra></extra>",
         )
     )
-    fig.add_vline(x=0, line_width=1, line_color="#64748b")
+    fig.add_vline(x=0, line_width=1.4, line_color="#94a3b8")
     fig.update_layout(
-        title=dict(text=title_plot, font=dict(size=14)),
+        title=dict(text=title_plot, font=dict(size=14.5, color="#f8fafc"), x=0.03),
         xaxis_title="Contribución local (+ favorece / − penaliza)",
         yaxis_title="",
-        height=340,
-        margin=dict(l=10, r=15, t=42, b=36),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        xaxis=dict(gridcolor="rgba(148,163,184,0.16)", zeroline=False),
-        yaxis=dict(gridcolor="rgba(0,0,0,0)"),
+        height=370,
+        margin=dict(l=16, r=28, t=48, b=44),
+        paper_bgcolor=card_bg,
+        plot_bgcolor=plot_bg,
+        font=dict(color="#e2e8f0"),
+        xaxis=dict(
+            range=[x_min, x_max],
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.25)",
+            gridwidth=1,
+            zeroline=False,
+            tickfont=dict(color="#cbd5e1", size=11),
+            title_font=dict(color="#cbd5e1", size=11.5),
+        ),
+        yaxis=dict(
+            showgrid=True,
+            gridcolor="rgba(148, 163, 184, 0.10)",
+            tickfont=dict(color="#f1f5f9", size=11.5),
+        ),
     )
     return fig
 
 
-def predict_ticket(title: str, body: str) -> dict:
+def predict_ticket(title: str, body: str, auto_translate: bool = True) -> dict:
     t0 = time.perf_counter()
     raw_text, clean_text, redacted = clean_and_anonymize_text(title, body)
-    override_triggered = bool(SAFETY_REGEX.search(clean_text))
+    model_text, was_translated = translate_if_spanish(clean_text, auto_translate)
+    override_triggered = bool(SAFETY_REGEX.search(clean_text) or SAFETY_REGEX.search(model_text))
 
     if DEMO_MODE:
-        lower = clean_text.lower()
+        lower = model_text.lower()
         if any(k in lower for k in ["xss", "sql", "security", "cve", "password", "breach"]):
             topic_pred, topic_probs = "security", {"security": 0.78, "bug": 0.14, "other": 0.08}
         elif any(k in lower for k in ["slow", "latency", "memory", "timeout", "lento"]):
@@ -295,14 +345,14 @@ def predict_ticket(title: str, body: str) -> dict:
         t_model = BUNDLE["topic_model"]
         p_model = BUNDLE["priority_model"]
 
-        t_proba_arr = t_model.predict_proba([clean_text])[0]
+        t_proba_arr = t_model.predict_proba([model_text])[0]
         t_classes = list(t_model.classes_)
         t_idx = int(np.argmax(t_proba_arr))
         topic_pred = str(t_classes[t_idx])
         topic_conf = float(t_proba_arr[t_idx])
         topic_probs = {str(c): float(p) for c, p in zip(t_classes, t_proba_arr)}
 
-        p_proba_arr = p_model.predict_proba([clean_text])[0]
+        p_proba_arr = p_model.predict_proba([model_text])[0]
         p_classes = list(p_model.classes_)
         p_idx = int(np.argmax(p_proba_arr))
         priority_pred = str(p_classes[p_idx])
@@ -339,6 +389,8 @@ def predict_ticket(title: str, body: str) -> dict:
         "title": title,
         "raw_text": raw_text,
         "clean_text": clean_text,
+        "model_text": model_text,
+        "was_translated": was_translated,
         "redacted": redacted,
         "topic": topic_pred,
         "topic_probs": topic_probs,
@@ -367,6 +419,7 @@ def record_metric(res: dict):
         {
             "Hora": res["timestamp"],
             "Ticket (anonimizado)": res["clean_text"][:75] + ("..." if len(res["clean_text"]) > 75 else ""),
+            "Idioma": "ES→EN" if res["was_translated"] else "EN/Orig",
             "Categoría": res["topic"],
             "Cola E-commerce": res["queue"],
             "Prioridad": res["priority"].upper(),
@@ -382,7 +435,7 @@ def record_metric(res: dict):
 st.title("🎫 Triage Inteligente de Tickets — Tienda Virtual Peruana")
 st.caption(
     "Prototipo de transferencia basado en ML calibrado (`victor-betus/github-issues-dataset`) · "
-    "Anonimización PII (Ley N° 29733 / GDPR) · Safety Override · Explicabilidad Plotly · Monitoreo de Drift"
+    "Soporte bilingüe ES→EN · Anonimización PII (Ley N° 29733 / GDPR) · Safety Override · Explicabilidad Plotly"
 )
 
 if DEMO_MODE:
@@ -408,15 +461,20 @@ with tab1:
         selected_ex = st.selectbox("Cargar ticket de ejemplo:", list(EXAMPLES.keys()))
         default_title, default_body = EXAMPLES[selected_ex]
         title_in = st.text_input(
-            "Título del ticket",
+            "Título del ticket (español o inglés)",
             value=default_title,
-            placeholder="Ej: Checkout payment gateway crash on mobile",
+            placeholder="Ej: Error al pagar con tarjeta Visa en el checkout",
         )
         body_in = st.text_area(
             "Descripción del ticket",
             value=default_body,
-            height=175,
+            height=165,
             placeholder="Describe el problema técnico, error o solicitud...",
+        )
+        auto_translate = st.checkbox(
+            "🌐 Traducir automáticamente tickets en español al idioma del modelo (ES → EN)",
+            value=True,
+            help="El modelo base fue entrenado en inglés (GitHub Issues). Al activar esta opción, el texto ya anonimizado se traduce al inglés antes de vectorizar.",
         )
         analyze_btn = st.button("Analizar y Clasificar Ticket", type="primary", use_container_width=True)
 
@@ -424,14 +482,14 @@ with tab1:
             if not title_in.strip() and not body_in.strip():
                 st.error("Ingresa al menos un título o una descripción.")
             else:
-                res = predict_ticket(title_in, body_in)
+                res = predict_ticket(title_in, body_in, auto_translate=auto_translate)
                 st.session_state.last_result = res
                 record_metric(res)
 
     with col_out:
         res = st.session_state.last_result
         if res is None:
-            st.info("Selecciona un ejemplo o escribe un ticket a la izquierda y haz clic en **Analizar y Clasificar Ticket**.")
+            st.info("Selecciona un ejemplo (en español o inglés) o escribe un ticket a la izquierda y haz clic en **Analizar y Clasificar Ticket**.")
         else:
             pill = (
                 '<span class="status-pill-review">🟡 DERIVAR A REVISIÓN HUMANA (Abstención)</span>'
@@ -452,13 +510,15 @@ with tab1:
             m3.metric("Latencia", f"{res['latency_ms']} ms")
 
             pii_txt = ", ".join(res["redacted"]) if res["redacted"] else "Sin datos personales detectados"
+            lang_txt = "Español detectado → traducido a inglés tras anonimizar PII" if res["was_translated"] else "Texto original procesado directamente"
             st.markdown(
                 f"""
                 <div class="info-card">
                     <b>Cola Tienda Virtual:</b> {res['queue']}<br>
                     <b>SLA sugerido:</b> {res['sla']}<br>
                     <b>Capa híbrida / Riesgo:</b> {res['override_note']}<br>
-                    <b>Privacidad (Ley N° 29733):</b> {pii_txt}
+                    <b>Privacidad (Ley N° 29733):</b> {pii_txt}<br>
+                    <b>Puente lingüístico:</b> {lang_txt}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -476,14 +536,14 @@ with tab1:
                     prob = res["priority_probs"].get(cls_name, 0.0)
                     st.progress(min(max(prob, 0.0), 1.0), text=f"{cls_name.upper()}: {prob:.1%}")
 
-            with st.expander("🔒 Ver comparación Antes vs. Después de anonimización PII (Ley N° 29733)"):
+            with st.expander("🔒 Ver pipeline de texto: Original → Anonimizado (PII) → Entrada del Modelo"):
                 p_col1, p_col2 = st.columns(2)
                 with p_col1:
-                    st.caption("Texto original ingresado")
+                    st.caption("1. Texto original ingresado")
                     st.code(res["raw_text"], language="text")
                 with p_col2:
-                    st.caption("Texto anonimizado recibido por el modelo")
-                    st.code(res["clean_text"], language="text")
+                    st.caption("2. Texto anonimizado y listo para el modelo")
+                    st.code(res["model_text"], language="text")
 
     if st.session_state.last_result is not None:
         st.subheader("Explicabilidad Local Interactiva (Contribución de Términos)")
@@ -491,7 +551,7 @@ with tab1:
         e1, e2 = st.columns(2)
         with e1:
             fig_t = build_plotly_explanation(
-                res["clean_text"],
+                res["model_text"],
                 None if DEMO_MODE else BUNDLE.get("topic_explainer_lr"),
                 res["topic"],
                 f"Categoría predicha: {res['topic']}",
@@ -499,7 +559,7 @@ with tab1:
             st.plotly_chart(fig_t, use_container_width=True)
         with e2:
             fig_p = build_plotly_explanation(
-                res["clean_text"],
+                res["model_text"],
                 None if DEMO_MODE else BUNDLE.get("priority_explainer_lr"),
                 res["priority"],
                 f"Prioridad predicha: {res['priority'].upper()}",
@@ -507,16 +567,16 @@ with tab1:
             st.plotly_chart(fig_p, use_container_width=True)
 
 # -----------------------------------------------------------------------------
-# PESTAÑA 2: TRIAJE POR LOTE (CSV) — ESCALABILIDAD OPERATIVA
+# PESTAÑA 2: TRIAJE POR LOTE (CSV)
 # -----------------------------------------------------------------------------
 with tab2:
     st.subheader("Clasificación Masiva de Tickets (Lote CSV)")
     st.write(
-        "Sube un archivo CSV con columnas `title` y `body` para clasificar múltiples tickets en milisegundos, "
+        "Sube un archivo CSV con columnas `title` y `body` (en español o inglés) para clasificar múltiples tickets, "
         "aplicar anonimización PII automáticamente y descargar la tabla enrutada."
     )
     st.download_button(
-        "📥 Descargar plantilla CSV de ejemplo (4 tickets)",
+        "📥 Descargar plantilla CSV de ejemplo (4 tickets en español)",
         data=SAMPLE_BATCH_CSV.encode("utf-8"),
         file_name="plantilla_tickets_ejemplo.csv",
         mime="text/csv",
@@ -531,9 +591,10 @@ with tab2:
             t_start = time.perf_counter()
             rows_out = []
             for _, row in df_in.iterrows():
-                r = predict_ticket(str(row.get("title", "")), str(row.get("body", "")))
+                r = predict_ticket(str(row.get("title", "")), str(row.get("body", "")), auto_translate=True)
                 rows_out.append({
                     "ticket_anonimizado": r["clean_text"][:100],
+                    "idioma": "ES→EN" if r["was_translated"] else "EN/Orig",
                     "topic": r["topic"],
                     "cola_ecommerce": r["queue"],
                     "priority": r["priority"].upper(),
@@ -544,7 +605,7 @@ with tab2:
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             df_out = pd.DataFrame(rows_out)
             st.success(f"✅ {len(df_out)} tickets clasificados en {total_ms} ms totales.")
-            st.dataframe(df_out, use_container_width=True)
+            st.dataframe(df_out, use_container_width=True, hide_index=True)
             st.download_button(
                 "📤 Descargar resultados clasificados (CSV)",
                 data=df_out.to_csv(index=False).encode("utf-8"),
@@ -637,10 +698,9 @@ with tab4:
     st.subheader("Arquitectura de Despliegue y Controles Éticos")
     st.markdown(
         """- **Plataforma de despliegue:** Streamlit Community Cloud (100% gratuito, conectado vía CI/CD automático a GitHub).
-- **Integración empresarial:** La función `predict_ticket()` está desacoplada de la capa visual, permitiendo empaquetarse como microservicio REST (`FastAPI`) para conectarse con Zendesk, Jira Service Management o el backend de la tienda virtual peruana.
-- **Privacidad desde el diseño (Ley N° 29733 — Perú y GDPR):** correos electrónicos, IPs, URLs, tokens y menciones `@usuario` se anonimizan antes de entrar al vectorizador TF-IDF y antes de guardarse en el log de feedback.
-- **Supervisión humana (*Human-in-the-Loop*):** cualquier ticket cuya probabilidad calibrada caiga por debajo del umbral de abstención se deriva automáticamente a un agente humano.
-- **Limitación conocida (Transferencia de dominio):** el modelo base fue entrenado sobre tickets técnicos en inglés (`victor-betus/github-issues-dataset`). Para operación productiva en español en una tienda virtual peruana, se recomienda reentrenamiento incremental con el log de feedback de la Pestaña 3."""
+- **Adaptación bilingüe (Tienda Virtual Peruana):** Los tickets en español pasan primero por anonimización PII (nunca se envían correos, IPs ni usuarios a traductores externos) y luego por un puente ligero ES→EN para aprovechar el vocabulario técnico del modelo entrenado sobre `victor-betus/github-issues-dataset`.
+- **Privacidad desde el diseño (Ley N° 29733 — Perú y GDPR):** correos electrónicos, IPs, URLs, tokens y menciones `@usuario` se reemplazan por marcadores anónimos antes de la inferencia y antes de guardarse en el log de feedback.
+- **Supervisión humana (*Human-in-the-Loop*):** cualquier ticket cuya probabilidad calibrada caiga por debajo del umbral de abstención se deriva automáticamente a un agente humano."""
     )
 
     if not DEMO_MODE and "metrics_summary" in BUNDLE:
@@ -668,7 +728,6 @@ with tab4:
                     f"y F1-Macro de **{std['f1_macro']:.4f}** a **{hyb['f1_macro']:.4f}**."
                 )
 
-            # Tabla limpia de métricas por clase
             rep = tm.get("classification_report_dict", {})
             rows_cls = []
             for cls_name in tm.get("classes", []):
